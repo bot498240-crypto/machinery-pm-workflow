@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#d71935">
   <title>Machinery PM | Monthly Plan Workflow</title>
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/dist/umd/supabase.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/html2canvas@1.4.1/dist/html2canvas.min.js"></script>
   <style>
 :root {
@@ -1278,9 +1279,163 @@ progress::-moz-progress-bar { border-radius: 9px; background: var(--green); }
         }
       }
 
+      const SUPABASE_URL = "https://aglvhhxnonrlwukweoyz.supabase.co";
+      const SUPABASE_ANON_KEY = "sb_publishable_X6qmXqOu3jbWJmAuCOhhPA_qcdglwwM";
+      let cloudClient = null;
+      let cloudSession = null;
+      let cloudReady = false;
+      let cloudSaveInFlight = false;
+      let cloudSaveQueued = false;
+
+      function ensureCloudLoginDialog() {
+        if ($("#pmCloudLoginDialog")) return;
+        const dialog = document.createElement("dialog");
+        dialog.id = "pmCloudLoginDialog";
+        dialog.style.cssText = "width:min(420px,calc(100vw - 32px));border:0;border-radius:16px;padding:0;box-shadow:0 20px 60px rgba(0,0,0,.22)";
+        dialog.innerHTML = `<form id="pmCloudLoginForm" style="padding:24px;display:grid;gap:12px">
+          <h2 style="margin:0">Machinery PM · ลงชื่อเข้าใช้</h2>
+          <p style="margin:0;color:#707077">ข้อมูล PM จะโหลดจากฐานข้อมูลส่วนกลางหลังยืนยันบัญชีสมาชิก</p>
+          <label>อีเมล<input id="pmCloudEmail" type="email" autocomplete="username" required style="width:100%;margin-top:4px"></label>
+          <label>รหัสผ่าน<input id="pmCloudPassword" type="password" autocomplete="current-password" required style="width:100%;margin-top:4px"></label>
+          <div id="pmCloudLoginError" role="alert" style="color:#c51d32;min-height:20px"></div>
+          <button type="submit" class="button button-primary">เข้าสู่ระบบ</button>
+        </form>`;
+        document.body.append(dialog);
+        $("#pmCloudLoginForm").addEventListener("submit", async event => {
+          event.preventDefault();
+          const email = $("#pmCloudEmail").value.trim();
+          const password = $("#pmCloudPassword").value;
+          $("#pmCloudLoginError").textContent = "กำลังเข้าสู่ระบบ...";
+          const result = await cloudClient.auth.signInWithPassword({ email, password });
+          if (result.error) {
+            $("#pmCloudLoginError").textContent = result.error.message;
+            return;
+          }
+          await initializeCloudSession(result.data.session);
+          dialog.close();
+        });
+      }
+
+      function showCloudLogin() {
+        return;
+        ensureCloudLoginDialog();
+        if (!$("#pmCloudLoginDialog").open) $("#pmCloudLoginDialog").showModal();
+        $("#pmCloudLoginError").textContent = "ลงชื่อเข้าใช้ด้วยบัญชีสมาชิก Supabase";
+      }
+
+      async function initializeCloudSession(session) {
+        cloudSession = session;
+        if (!session) {
+          cloudReady = false;
+          showCloudLogin();
+          return;
+        }
+        const member = await cloudClient.from("pm_members")
+          .select("role,active,display_name,email")
+          .eq("user_id", session.user.id)
+          .maybeSingle();
+        if (member.error) throw member.error;
+        if (!member.data || !member.data.active) {
+          await cloudClient.auth.signOut();
+          cloudSession = null;
+          cloudReady = false;
+          ensureCloudLoginDialog();
+          $("#pmCloudLoginError").textContent = "บัญชีนี้ยังไม่เปิดใช้งาน กรุณาติดต่อผู้ดูแลระบบ";
+          showCloudLogin();
+          return;
+        }
+        role = member.data.role === "engineer" ? "engineer" : member.data.role === "admin" ? "admin" : "user";
+        sessionStorage.setItem(ROLE_KEY, role);
+        cloudReady = true;
+
+        const loaded = await cloudClient.rpc("pm_state_load");
+        if (loaded.error) throw loaded.error;
+        const cloudState = loaded.data && typeof loaded.data === "object" && !Array.isArray(loaded.data) ? loaded.data : null;
+        const hasCloudState = cloudState && (Object.keys(cloudState).length > 0);
+        if (hasCloudState) {
+          const normalizedState = structuredClone(initialState);
+          Object.keys(normalizedState).forEach(key => {
+            if (cloudState[key] !== undefined) {
+              if (!Array.isArray(normalizedState[key]) || Array.isArray(cloudState[key])) {
+                normalizedState[key] = cloudState[key];
+              }
+            }
+          });
+          state = normalizedState;
+          localStorage.setItem(DATA_KEY, JSON.stringify(state));
+        } else {
+          await saveCloudState();
+        }
+        renderAll();
+      }
+
+      async function saveCloudState() {
+        if (!cloudClient) return;
+        if (!cloudReady) return;
+        if (cloudSaveInFlight) {
+          cloudSaveQueued = true;
+          return;
+        }
+        cloudSaveInFlight = true;
+        try {
+          const saved = await cloudClient
+            .from("pm_workflow_state")
+            .upsert({
+              id: 1,
+              state,
+              version: new Date().getTime(),
+              updated_at: new Date().toISOString()
+            }, { onConflict: "id" });
+          if (saved.error) throw saved.error;
+        } catch (error) {
+          console.error("Could not save PM workflow state to Supabase", error);
+          toast("บันทึก Cloud ไม่สำเร็จ · ตรวจสอบการเชื่อมต่อฐานข้อมูล", true);
+        } finally {
+          cloudSaveInFlight = false;
+          if (cloudSaveQueued) {
+            cloudSaveQueued = false;
+            void saveCloudState();
+          }
+        }
+      }
+
+      async function initializeCloud() {
+        if (!window.supabase || !window.supabase.createClient) {
+          toast("โหลด Supabase client ไม่สำเร็จ", true);
+          return;
+        }
+        cloudClient = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
+          auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false }
+        });
+        try {
+          cloudReady = true;
+          const loaded = await cloudClient
+            .from("pm_workflow_state")
+            .select("state")
+            .eq("id", 1)
+            .maybeSingle();
+          if (loaded.error) throw loaded.error;
+          const cloudState = loaded.data?.state;
+          const isUsableCloudState = cloudState &&
+            Array.isArray(cloudState.machines) &&
+            Array.isArray(cloudState.plans);
+          if (isUsableCloudState) {
+            state = cloudState;
+            localStorage.setItem(DATA_KEY, JSON.stringify(state));
+          } else {
+            await saveCloudState();
+          }
+          renderAll();
+        } catch (error) {
+          console.error("Could not initialize cloud storage", error);
+          toast("เชื่อมต่อพื้นที่เก็บข้อมูลส่วนกลางไม่สำเร็จ", true);
+        }
+      }
+
       function saveState() {
         try {
           localStorage.setItem(DATA_KEY, JSON.stringify(state));
+          void saveCloudState();
           return true;
         } catch (error) {
           console.error("Could not save PM workflow data", error);
@@ -5164,7 +5319,7 @@ progress::-moz-progress-bar { border-radius: 9px; background: var(--green); }
         setTimeout(() => URL.revokeObjectURL(url), 1500);
       }
 
-      const PNG_EXPORT_FOLDER = "DataBesa";
+      const PNG_EXPORT_FOLDER = "C:\\Users\\narongrit-s\\Desktop\\ฝึกงาน 2026\\DataBesa";
       let pngExportInProgress = false;
 
       function safePngFileName(value) {
@@ -5319,7 +5474,7 @@ progress::-moz-progress-bar { border-radius: 9px; background: var(--green); }
       });
 
       const PDF_EXPORT_FOLDER = "PM CHECK TABLE";
-      const PDF_EXPORT_FOLDER_PATH = "DataBesa\\PM CHECK TABLE";
+      const PDF_EXPORT_FOLDER_PATH = "C:\\Users\\narongrit-s\\Desktop\\ฝึกงาน 2026\\DataBesa\\PM CHECK TABLE";
       let pdfExportInProgress = false;
       let pdfPreviewObjectUrl = "";
 
@@ -6129,6 +6284,7 @@ progress::-moz-progress-bar { border-radius: 9px; background: var(--green); }
       addScheduleRow();
       addPreplanRow();
       renderAll();
+      initializeCloud();
       window.setInterval(() => {
         if (purgeExpiredTrash()) renderAll();
       }, 60000);
