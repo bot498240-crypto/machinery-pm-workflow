@@ -5531,33 +5531,51 @@ progress::-moz-progress-bar { border-radius: 9px; background: var(--green); }
       }
 
       async function savePdfToLocalFolder(blob, fileName, machineFolder) {
-        const endpoint = location.protocol === "file:"
-          ? "http://127.0.0.1:4173/__save_pdf"
-          : "/__save_pdf";
-        if (!/^https?:$/.test(location.protocol) && location.protocol !== "file:") {
-          throw new Error("โปรโตคอลของหน้าเว็บนี้ไม่รองรับการบันทึก PDF");
+        if (!cloudClient) {
+          const objectUrl = URL.createObjectURL(blob);
+          return {
+            path: `${PDF_EXPORT_FOLDER}/${machineFolder}/${fileName}`,
+            url: objectUrl,
+            objectUrl
+          };
         }
-        let response;
+
+        const storagePath = `${PDF_EXPORT_FOLDER}/${machineFolder}/${fileName}`;
         try {
-          response = await fetch(`${endpoint}?folder=${encodeURIComponent(PDF_EXPORT_FOLDER)}&machine=${encodeURIComponent(machineFolder)}&name=${encodeURIComponent(fileName)}`, {
-            method: "POST",
-            headers: { "Content-Type": "application/pdf" },
-            body: blob
-          });
+          const uploaded = await cloudClient.storage
+            .from("machinery-pm-files")
+            .upload(storagePath, blob, {
+              contentType: "application/pdf",
+              upsert: true,
+              cacheControl: "3600"
+            });
+          if (uploaded.error) throw uploaded.error;
+
+          const publicUrl = cloudClient.storage
+            .from("machinery-pm-files")
+            .getPublicUrl(storagePath).data.publicUrl;
+          return {
+            path: storagePath,
+            url: publicUrl,
+            objectUrl: ""
+          };
         } catch (error) {
-          if (location.protocol === "file:") {
-            throw new Error("เชื่อมต่อเซิร์ฟเวอร์บันทึก PDF ไม่ได้ · ตรวจสอบว่า png_preview_server.py กำลังทำงานอยู่");
-          }
-          throw error;
+          const objectUrl = URL.createObjectURL(blob);
+          return {
+            path: `${PDF_EXPORT_FOLDER}/${machineFolder}/${fileName}`,
+            url: objectUrl,
+            objectUrl,
+            storageError: error
+          };
         }
-        if (!response.ok) throw new Error(`เซิร์ฟเวอร์บันทึก PDF ตอบกลับ ${response.status}`);
-        return response.json();
       }
 
       function showPdfPreview(file, machineFolder) {
         if (pdfPreviewObjectUrl) URL.revokeObjectURL(pdfPreviewObjectUrl);
         pdfPreviewObjectUrl = file.objectUrl || "";
-        $("#pdfPreviewMeta").textContent = `${PDF_EXPORT_FOLDER_PATH}\\${machineFolder}\\${file.name}`;
+        $("#pdfPreviewMeta").textContent = file.path && file.path.includes("/")
+          ? `Supabase Storage · machinery-pm-files/${file.path}`
+          : `${PDF_EXPORT_FOLDER_PATH}\\${machineFolder}\\${file.name}`;
         $("#pdfPreviewFrame").src = file.url.startsWith("blob:")
           ? file.url
           : `${file.url}${file.url.includes("?") ? "&" : "?"}t=${Date.now()}`;
@@ -5672,10 +5690,13 @@ progress::-moz-progress-bar { border-radius: 9px; background: var(--green); }
           const saved = await savePdfToLocalFolder(buildImagePdf(pages), fileName, machineFolder);
           showPdfPreview({
             name: fileName,
-            url: location.protocol === "file:" ? `http://127.0.0.1:4173${saved.url}` : saved.url,
-            objectUrl: ""
+            path: saved.path,
+            url: saved.url,
+            objectUrl: saved.objectUrl || ""
           }, machineFolder);
-          toast(`บันทึก PDF แล้ว: ${fileName}\nโฟลเดอร์: ${PDF_EXPORT_FOLDER_PATH}\\${machineFolder}`);
+          toast(saved.storageError
+            ? `สร้าง PDF แล้วและเปิดพรีวิว: ${fileName}\nอัปโหลด Cloud ไม่สำเร็จ`
+            : `บันทึก PDF แล้วและเปิดพรีวิว: ${fileName}\nStorage: machinery-pm-files/${PDF_EXPORT_FOLDER}/${machineFolder}`);
         } finally {
           pdfExportInProgress = false;
           printFrame.remove();
