@@ -1407,6 +1407,18 @@ progress::-moz-progress-bar { border-radius: 9px; background: var(--green); }
         cloudClient = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
           auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false }
         });
+        let lastAppliedCloudJson = "";
+        const applyCloudState = cloudState => {
+          if (!cloudState ||
+              !Array.isArray(cloudState.machines) ||
+              !Array.isArray(cloudState.plans)) return;
+          const cloudJson = JSON.stringify(cloudState);
+          if (cloudJson === lastAppliedCloudJson) return;
+          lastAppliedCloudJson = cloudJson;
+          state = cloudState;
+          localStorage.setItem(DATA_KEY, JSON.stringify(state));
+          renderAll();
+        };
         try {
           cloudReady = true;
           const loaded = await cloudClient
@@ -1420,12 +1432,31 @@ progress::-moz-progress-bar { border-radius: 9px; background: var(--green); }
             Array.isArray(cloudState.machines) &&
             Array.isArray(cloudState.plans);
           if (isUsableCloudState) {
-            state = cloudState;
-            localStorage.setItem(DATA_KEY, JSON.stringify(state));
+            applyCloudState(cloudState);
           } else {
             await saveCloudState();
           }
-          renderAll();
+          if (cloudClient.channel) {
+            cloudClient.channel("pm-workflow-state-sync")
+              .on("postgres_changes", {
+                event: "*",
+                schema: "public",
+                table: "pm_workflow_state",
+                filter: "id=eq.1"
+              }, payload => applyCloudState(payload.new?.state))
+              .subscribe();
+          }
+          window.setInterval(async () => {
+            if (!cloudReady) return;
+            try {
+              const latest = await cloudClient
+                .from("pm_workflow_state")
+                .select("state")
+                .eq("id", 1)
+                .maybeSingle();
+              if (!latest.error) applyCloudState(latest.data?.state);
+            } catch {}
+          }, 3000);
         } catch (error) {
           console.error("Could not initialize cloud storage", error);
           toast("เชื่อมต่อพื้นที่เก็บข้อมูลส่วนกลางไม่สำเร็จ", true);
